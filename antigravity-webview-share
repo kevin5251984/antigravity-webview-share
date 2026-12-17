@@ -1,0 +1,482 @@
+#!/usr/bin/env bash
+# antigravity-webview-share — share one built-in browser (webview) storage
+# between several Google accounts in Antigravity on macOS.
+#
+# Antigravity keeps a separate Electron partition per signed-in Google account:
+#   ~/Library/Application Support/antigravity/Partitions/hub-browser-<hash>
+# where <hash> is an 8-hex-digit hash of the lower-cased, trimmed email.
+# Linking a secondary account's partition folder to the primary account's
+# folder (a symlink) makes both accounts use the same webview logins.
+#
+# Safety rules: never deletes data (secondary folders are moved into a backup
+# folder), never touches anything outside the Partitions folder and the backup
+# folder, never reads or prints cookie / storage contents.
+
+set -euo pipefail
+
+VERSION="0.1.0"
+PROG="antigravity-webview-share"
+
+PARTITIONS_DIR="${ANTIGRAVITY_PARTITIONS_DIR:-$HOME/Library/Application Support/antigravity/Partitions}"
+ACCOUNTS_FILE="${ANTIGRAVITY_ACCOUNTS_FILE:-$HOME/.gemini/google_accounts.json}"
+
+DRY_RUN=0
+ASSUME_YES=0
+RELAUNCH=0
+PRIMARY=""
+BACKUP_DIR=""
+WAS_RUNNING=0
+
+die() { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit 1; }
+info() { printf '%s\n' "$*"; }
+
+usage() {
+  cat <<'EOF'
+antigravity-webview-share — share Antigravity's built-in browser (webview)
+logins between several Google accounts on macOS.
+
+Usage:
+  antigravity-webview-share hash <email>...
+  antigravity-webview-share list [email...]
+  antigravity-webview-share link --primary <email> <secondary-email>... [options]
+  antigravity-webview-share unlink <secondary-email>... --backup <dir> [options]
+  antigravity-webview-share --help | --version
+
+Commands:
+  hash     Print the partition folder name (hub-browser-<hash>) for each email.
+  list     Show existing hub-browser-* folders with size, symlink status and
+           target. With emails, also show which folder each email maps to. If no
+           emails are given and ~/.gemini/google_accounts.json exists, emails
+           found in that file are mapped instead (best effort).
+  link     Point each secondary account's partition folder at the primary
+           account's folder. Existing secondary folders are moved into
+           ~/antigravity-webview-backup-YYYYMMDD-HHMMSS/<folder>-original.
+           Already correctly linked secondaries are skipped.
+  unlink   Remove the symlink of each secondary and restore its
+           <folder>-original from the given backup directory. The symlink
+           itself is moved into the backup, not deleted.
+
+Options for link/unlink:
+  --dry-run        Show what would be done without changing anything.
+  --yes, -y        Do not ask for confirmation before quitting Antigravity.
+  --relaunch       Reopen Antigravity afterwards if it was quit by this tool.
+  --backup <dir>   link: use this backup directory instead of a new timestamped
+                   one. unlink: required; the backup to restore from.
+
+Environment:
+  ANTIGRAVITY_PARTITIONS_DIR      Override the Partitions folder (for testing).
+  ANTIGRAVITY_ACCOUNTS_FILE       Override ~/.gemini/google_accounts.json.
+  ANTIGRAVITY_SKIP_APP_CONTROL=1  Never quit or relaunch Antigravity.
+EOF
+}
+
+# ---------------------------------------------------------------- hashing ---
+
+# JS-like email.trim().toLowerCase() for ASCII. Non-ASCII input is rejected
+# earlier, because Antigravity hashes UTF-16 code units.
+normalize_email() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  local LC_ALL=C
+  printf '%s' "$s" | tr 'A-Z' 'a-z'
+}
+
+# FNV-1a variant used by Antigravity, in pure bash arithmetic (bash integers
+# are signed 64-bit, so the intermediate product cannot overflow):
+#   h = 2166136261
+#   for each character c: h ^= c; h = (h * 16777619) mod 2^32
+# Multiplying by 16777619 equals adding (h<<1)+(h<<4)+(h<<7)+(h<<8)+(h<<24).
+fnv_hash() {
+  local s="$1" h=2166136261 i n=${#1} c
+  local LC_ALL=C
+  for ((i = 0; i < n; i++)); do
+    printf -v c '%d' "'${s:i:1}"
+    ((c < 0)) && ((c += 256))
+    ((h ^= c))
+    ((h = (h * 16777619) & 0xFFFFFFFF))
+  done
+  printf '%08x' "$h"
+}
+
+partition_name() {
+  printf 'hub-browser-%s' "$(fnv_hash "$(normalize_email "$1")")"
+}
+
+validate_email() {
+  local e
+  e="$(normalize_email "$1")"
+  [[ -n "$e" ]] || die "empty email"
+  [[ "$e" == *@* ]] || die "not an email address: $1"
+  [[ "$e" != *[[:space:]]* ]] || die "email contains whitespace: $1"
+  if printf '%s' "$e" | LC_ALL=C grep -q '[^ -~]'; then
+    die "non-ASCII email is not supported: $1"
+  fi
+}
+
+# ------------------------------------------------------------ app control ---
+
+app_control_enabled() {
+  [[ "${ANTIGRAVITY_SKIP_APP_CONTROL:-}" == 1 ]] && return 1
+  [[ "$(uname -s)" == Darwin ]] || return 1
+  return 0
+}
+
+antigravity_running() {
+  app_control_enabled || return 1
+  pgrep -x "Antigravity" >/dev/null 2>&1
+}
+
+confirm() {
+  local prompt="$1" ans
+  if ((ASSUME_YES)); then return 0; fi
+  if [[ ! -t 0 ]]; then
+    die "confirmation needed ($prompt) but stdin is not a terminal; pass --yes"
+  fi
+  printf '%s [y/N] ' "$prompt" >&2
+  read -r ans || ans=""
+  [[ "$ans" == y || "$ans" == Y || "$ans" == yes || "$ans" == YES ]]
+}
+
+# Quit Antigravity if it is running. In dry-run mode only report.
+quit_antigravity_if_running() {
+  WAS_RUNNING=0
+  if ! app_control_enabled; then
+    info "Skipping Antigravity quit/relaunch (not macOS or app control disabled)."
+    return 0
+  fi
+  if antigravity_running; then
+    WAS_RUNNING=1
+    if ((DRY_RUN)); then
+      info "[dry-run] Antigravity is running and would be quit."
+      return 0
+    fi
+    confirm "Antigravity is running. Quit it now?" || die "aborted by user"
+    osascript -e 'quit app "Antigravity"' >/dev/null 2>&1 || true
+    local i
+    for ((i = 0; i < 60; i++)); do
+      antigravity_running || break
+      sleep 0.5
+    done
+    if antigravity_running; then
+      die "Antigravity is still running; quit it manually and retry (nothing was changed)"
+    fi
+    info "Antigravity quit."
+  else
+    info "Antigravity is not running."
+  fi
+}
+
+relaunch_antigravity_if_requested() {
+  ((RELAUNCH)) || return 0
+  app_control_enabled || return 0
+  if ((DRY_RUN)); then
+    info "[dry-run] would relaunch Antigravity if it had been quit."
+    return 0
+  fi
+  if ((WAS_RUNNING)); then
+    open -a Antigravity
+    info "Antigravity relaunched."
+  else
+    info "Antigravity was not running before; not relaunching."
+  fi
+}
+
+run() {
+  if ((DRY_RUN)); then
+    printf '[dry-run] would run:'
+    printf ' %q' "$@"
+    printf '\n'
+  else
+    "$@"
+  fi
+}
+
+human_size() {
+  du -sh "$1" 2>/dev/null | awk '{print $1}'
+}
+
+# --------------------------------------------------------------- commands ---
+
+cmd_hash() {
+  (($#)) || die "hash: need at least one email"
+  local e
+  for e in "$@"; do
+    validate_email "$e"
+    partition_name "$e"
+    printf '\n'
+  done
+}
+
+# Best-effort extraction of email-looking strings from the accounts file,
+# whose format is not documented.
+accounts_from_file() {
+  [[ -f "$ACCOUNTS_FILE" ]] || return 0
+  { LC_ALL=C grep -oE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' "$ACCOUNTS_FILE" 2>/dev/null || true; } \
+    | tr 'A-Z' 'a-z' | awk '!seen[$0]++'
+}
+
+describe_folder() {
+  local name="$1" p="$PARTITIONS_DIR/$1" target
+  if [[ -L "$p" ]]; then
+    target="$(readlink "$p")"
+    if [[ -e "$p" ]]; then
+      printf '  %-28s symlink -> %s\n' "$name" "$target"
+    else
+      printf '  %-28s symlink -> %s (BROKEN)\n' "$name" "$target"
+    fi
+  elif [[ -d "$p" ]]; then
+    printf '  %-28s directory  size %s\n' "$name" "$(human_size "$p")"
+  elif [[ -e "$p" ]]; then
+    printf '  %-28s (not a directory)\n' "$name"
+  else
+    printf '  %-28s (does not exist)\n' "$name"
+  fi
+}
+
+cmd_list() {
+  info "Partitions folder: $PARTITIONS_DIR"
+  if [[ ! -d "$PARTITIONS_DIR" ]]; then
+    info "  (folder not found)"
+  else
+    local found=0 p name
+    while IFS= read -r p; do
+      [[ -n "$p" ]] || continue
+      found=1
+      describe_folder "$(basename "$p")"
+    done < <(find "$PARTITIONS_DIR" -mindepth 1 -maxdepth 1 -name 'hub-browser-*' | LC_ALL=C sort)
+    ((found)) || info "  (no hub-browser-* folders)"
+  fi
+
+  local emails=() from_file=() e name
+  if (($# == 0)); then
+    while IFS= read -r e; do [[ -n "$e" ]] && from_file+=("$e"); done < <(accounts_from_file)
+    if ((${#from_file[@]})); then
+      emails=("${from_file[@]}")
+      info ""
+      info "Accounts found in $ACCOUNTS_FILE (best effort):"
+    fi
+  else
+    emails=("$@")
+    info ""
+    info "Email mapping:"
+  fi
+  for e in "${emails[@]+"${emails[@]}"}"; do
+    validate_email "$e"
+    name="$(partition_name "$e")"
+    if [[ -L "$PARTITIONS_DIR/$name" ]]; then
+      printf '  %s -> %s (symlink -> %s)\n' "$e" "$name" "$(readlink "$PARTITIONS_DIR/$name")"
+    elif [[ -d "$PARTITIONS_DIR/$name" ]]; then
+      printf '  %s -> %s (directory)\n' "$e" "$name"
+    else
+      printf '  %s -> %s (does not exist)\n' "$e" "$name"
+    fi
+  done
+}
+
+new_backup_dir() {
+  printf '%s/antigravity-webview-backup-%s' "$HOME" "$(date +%Y%m%d-%H%M%S)"
+}
+
+# Copy a folder into the backup (never removes the source).
+backup_copy() {
+  local src="$1" dst="$2"
+  if ((DRY_RUN)); then
+    printf '[dry-run] would back up: %q -> %q\n' "$src" "$dst"
+    return 0
+  fi
+  if command -v ditto >/dev/null 2>&1; then
+    ditto "$src" "$dst"
+  else
+    cp -a "$src" "$dst"
+  fi
+}
+
+cmd_link() {
+  local secondaries=()
+  while (($#)); do
+    case "$1" in
+      --primary) [[ $# -ge 2 ]] || die "--primary needs an email"; PRIMARY="$2"; shift 2 ;;
+      --primary=*) PRIMARY="${1#--primary=}"; shift ;;
+      --backup) [[ $# -ge 2 ]] || die "--backup needs a directory"; BACKUP_DIR="$2"; shift 2 ;;
+      --backup=*) BACKUP_DIR="${1#--backup=}"; shift ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      --yes|-y) ASSUME_YES=1; shift ;;
+      --relaunch) RELAUNCH=1; shift ;;
+      -*) die "link: unknown option $1" ;;
+      *) secondaries+=("$1"); shift ;;
+    esac
+  done
+  [[ -n "$PRIMARY" ]] || die "link: --primary <email> is required"
+  ((${#secondaries[@]})) || die "link: need at least one secondary email"
+  validate_email "$PRIMARY"
+  local s
+  for s in "${secondaries[@]}"; do validate_email "$s"; done
+
+  [[ -d "$PARTITIONS_DIR" ]] || die "Partitions folder not found: $PARTITIONS_DIR"
+
+  local pname ppath
+  pname="$(partition_name "$PRIMARY")"
+  ppath="$PARTITIONS_DIR/$pname"
+  if [[ -L "$ppath" ]]; then
+    die "primary folder $pname is itself a symlink; choose the account whose folder is a real directory"
+  fi
+  [[ -d "$ppath" ]] || die "primary folder does not exist: $ppath (sign in to Antigravity with the primary account and open its browser once)"
+
+  # Work out what to do before touching anything or quitting the app.
+  local todo=() sname spath
+  for s in "${secondaries[@]}"; do
+    sname="$(partition_name "$s")"
+    spath="$PARTITIONS_DIR/$sname"
+    if [[ "$sname" == "$pname" ]]; then
+      info "skip: $s maps to the primary folder $pname"
+      continue
+    fi
+    local dup=0 t
+    for t in "${todo[@]+"${todo[@]}"}"; do [[ "$t" == "$sname" ]] && dup=1; done
+    ((dup)) && continue
+    if [[ -L "$spath" ]]; then
+      local tgt; tgt="$(readlink "$spath")"
+      if [[ "$tgt" == "$pname" || "$tgt" == "$ppath" ]]; then
+        info "skip: $sname is already linked to $pname"
+        continue
+      fi
+      die "$sname is a symlink to something else ($tgt); refusing to change it"
+    fi
+    if [[ -e "$spath" && ! -d "$spath" ]]; then
+      die "$sname exists but is not a directory; refusing"
+    fi
+    todo+=("$sname")
+  done
+
+  if ((${#todo[@]} == 0)); then
+    info "Nothing to do."
+    return 0
+  fi
+
+  [[ -n "$BACKUP_DIR" ]] || BACKUP_DIR="$(new_backup_dir)"
+  if [[ -e "$BACKUP_DIR" && ! -d "$BACKUP_DIR" ]]; then die "backup path is not a directory: $BACKUP_DIR"; fi
+
+  info "Primary: $PRIMARY -> $pname"
+  for sname in "${todo[@]}"; do
+    if [[ -d "$PARTITIONS_DIR/$sname" ]]; then
+      info "Secondary: $sname (existing folder will be moved to $BACKUP_DIR/$sname-original)"
+    else
+      info "Secondary: $sname (no folder yet; symlink will be created)"
+    fi
+  done
+  info "Backup directory: $BACKUP_DIR"
+
+  quit_antigravity_if_running
+
+  run mkdir -p "$BACKUP_DIR"
+  # Full copy of the primary folder, plus a copy of every secondary folder
+  # that is about to be moved (the moved folder itself is kept as -original).
+  if [[ ! -e "$BACKUP_DIR/$pname-backup" ]]; then
+    backup_copy "$ppath" "$BACKUP_DIR/$pname-backup"
+  fi
+  for sname in "${todo[@]}"; do
+    spath="$PARTITIONS_DIR/$sname"
+    if [[ -d "$spath" && ! -L "$spath" ]]; then
+      if [[ -e "$BACKUP_DIR/$sname-original" || -L "$BACKUP_DIR/$sname-original" ]]; then
+        die "$BACKUP_DIR/$sname-original already exists; refusing to overwrite it"
+      fi
+      backup_copy "$spath" "$BACKUP_DIR/$sname-copy"
+      run mv "$spath" "$BACKUP_DIR/$sname-original"
+    fi
+    # Relative symlink so the Partitions folder can be moved as a whole.
+    run ln -s "$pname" "$spath"
+  done
+
+  if ((DRY_RUN)); then
+    info "[dry-run] no changes made."
+  else
+    info "Done. Backup: $BACKUP_DIR"
+    for sname in "${todo[@]}"; do
+      printf '  %s -> %s\n' "$sname" "$(readlink "$PARTITIONS_DIR/$sname")"
+    done
+  fi
+  relaunch_antigravity_if_requested
+}
+
+cmd_unlink() {
+  local secondaries=()
+  while (($#)); do
+    case "$1" in
+      --backup) [[ $# -ge 2 ]] || die "--backup needs a directory"; BACKUP_DIR="$2"; shift 2 ;;
+      --backup=*) BACKUP_DIR="${1#--backup=}"; shift ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      --yes|-y) ASSUME_YES=1; shift ;;
+      --relaunch) RELAUNCH=1; shift ;;
+      -*) die "unlink: unknown option $1" ;;
+      *) secondaries+=("$1"); shift ;;
+    esac
+  done
+  ((${#secondaries[@]})) || die "unlink: need at least one secondary email"
+  [[ -n "$BACKUP_DIR" ]] || die "unlink: --backup <dir> is required"
+  [[ -d "$BACKUP_DIR" ]] || die "backup directory not found: $BACKUP_DIR"
+  [[ -d "$PARTITIONS_DIR" ]] || die "Partitions folder not found: $PARTITIONS_DIR"
+
+  local todo=() s sname spath
+  for s in "${secondaries[@]}"; do
+    validate_email "$s"
+    sname="$(partition_name "$s")"
+    spath="$PARTITIONS_DIR/$sname"
+    if [[ ! -L "$spath" ]]; then
+      if [[ -e "$spath" ]]; then
+        info "skip: $sname is not a symlink"
+      else
+        info "skip: $sname does not exist"
+      fi
+      continue
+    fi
+    todo+=("$sname")
+  done
+  ((${#todo[@]})) || { info "Nothing to do."; return 0; }
+
+  for sname in "${todo[@]}"; do
+    if [[ -d "$BACKUP_DIR/$sname-original" && ! -L "$BACKUP_DIR/$sname-original" ]]; then
+      info "$sname: will remove symlink and restore $BACKUP_DIR/$sname-original"
+    else
+      info "$sname: will remove symlink (no $sname-original in backup; Antigravity will recreate an empty folder)"
+    fi
+  done
+
+  quit_antigravity_if_running
+
+  local n kept
+  for sname in "${todo[@]}"; do
+    spath="$PARTITIONS_DIR/$sname"
+    # Keep the symlink itself in the backup instead of deleting it.
+    kept="$BACKUP_DIR/$sname-symlink"
+    n=1
+    while [[ -e "$kept" || -L "$kept" ]]; do kept="$BACKUP_DIR/$sname-symlink.$n"; ((n++)); done
+    run mv "$spath" "$kept"
+    if [[ -d "$BACKUP_DIR/$sname-original" && ! -L "$BACKUP_DIR/$sname-original" ]]; then
+      run mv "$BACKUP_DIR/$sname-original" "$spath"
+    fi
+  done
+
+  if ((DRY_RUN)); then
+    info "[dry-run] no changes made."
+  else
+    info "Done."
+  fi
+  relaunch_antigravity_if_requested
+}
+
+main() {
+  (($#)) || { usage; exit 1; }
+  local cmd="$1"; shift
+  case "$cmd" in
+    -h|--help|help) usage ;;
+    -V|--version|version) printf '%s %s\n' "$PROG" "$VERSION" ;;
+    hash) cmd_hash "$@" ;;
+    list|ls) cmd_list "$@" ;;
+    link) cmd_link "$@" ;;
+    unlink) cmd_unlink "$@" ;;
+    *) usage >&2; die "unknown command: $cmd" ;;
+  esac
+}
+
+main "$@"
